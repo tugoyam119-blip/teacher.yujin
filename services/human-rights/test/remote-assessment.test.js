@@ -130,3 +130,50 @@ test('deployment schedule is identity-checked, persistent and applied only once'
  const bad=harness({seed:{'roster.json':{enabled:true,rows:[{...who,name:'다른이름',class_no:2}]}},env:{HR_REMOTE_WINDOW_ONCE:JSON.stringify(config)}});
  try{assert.equal((await bad.request('/api/bootstrap?student_id=10211')).body.session.remote_configured,undefined)}finally{bad.cleanup()}
 });
+
+test('one makeup student keeps working after the classroom timer and personal 90 minutes',async t=>{
+ const sessionId='test-makeup-session';
+ const h=harness({env:{HR_MAKEUP_SESSION_ID:sessionId,HR_MAKEUP_STUDENT_ID:who.student_id}});
+ t.after(()=>h.cleanup());
+ const start=new Date(h.clock.value).toISOString();
+ h.put('roster.json',{enabled:true,rows:[{...who,class_no:2},{...other,class_no:2}]});
+ h.put('control.json',{server_open:1,is_open:1,class_no:2,period_type:'makeup',session_id:sessionId,
+  opened_at:start,run_started_at:start,timer_running:true,elapsed_seconds:2695,auto_pause_limit_seconds:2700,phase:'running'});
+ h.put('time/10211.json',{student_id:who.student_id,period1_used:2700,period2_used:2698});
+ h.put('progress/10211.json',{student_id:who.student_id,payload:{...payload,step:3},submitted:false});
+ const view=async(id=who.student_id)=>(await h.request('/api/bootstrap?student_id='+id)).body.session;
+ const post=(url,b={})=>h.request(url,{...who,...b});
+ const admin=(action,b={})=>h.request('/api/teacher/classroom/'+action,{pin:'test-only',...b});
+ assert.equal((await view()).makeup_open_ended,true);
+ assert.equal((await post('/api/save',{payload})).status,200);
+ h.advance(4000);
+ await post('/api/heartbeat',{active:true,submitted:false,step:6});
+ assert.equal((await view()).extra_seconds,2);
+ h.advance(1000);
+ assert.equal((await view(other.student_id)).is_open,0);
+ assert.equal(h.read('control.json').auto_paused,true);
+ assert.equal((await view()).is_open,1);
+ assert.equal((await view()).classroom_elapsed_seconds,2700);
+ await post('/api/heartbeat',{active:true,submitted:false,step:6});
+ h.advance(10000);
+ await post('/api/heartbeat',{active:true,submitted:false,step:7});
+ assert.equal((await view()).extra_seconds,13);
+ assert.equal((await post('/api/manual-save',{payload})).status,200);
+ assert.equal((await admin('pause')).status,200);
+ assert.equal((await view()).is_open,0);
+ assert.equal((await post('/api/save',{payload})).status,403);
+ h.advance(7200000);
+ assert.equal((await admin('start')).status,200);
+ assert.equal((await view()).is_open,1);
+ assert.equal((await view()).extra_seconds,13);
+ assert.equal((await post('/api/submit',{payload})).status,200);
+ const receipt=h.read('progress/10211.json');
+ assert.equal(receipt.total_used_seconds_at_submit,5413);
+ assert.equal(receipt.extra_seconds_at_submit,13);
+ assert.equal(receipt.time_penalty_at_submit,2);
+ assert.equal(receipt.payload.answer3,payload.answer3);
+ assert.equal((await admin('close')).status,200);
+ assert.equal((await view()).is_open,0);
+ assert.equal((await admin('begin',{class_no:2,period_type:'makeup'})).status,200);
+ assert.equal((await view()).makeup_open_ended,false);
+});
